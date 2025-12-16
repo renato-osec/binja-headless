@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 g_ServiceThread: Optional[threading.Thread] = None
 g_Server: Optional[rpyc.utils.server.ThreadedServer] = None
 __bv: Optional["binaryninja.binaryview.BinaryView"] = None
+g_loaded_bvs: list = []  # bvs loaded
+g_exec_ns: dict = {}  # namespace stuff
 
 
 def register_settings() -> None:
@@ -70,16 +72,123 @@ class BinjaRpycService(rpyc.Service):
     exposed_binaryninja = binaryninja
 
     def exposed_bv(self):
-        return self.bv
+        try:
+            from binaryninjaui import UIContext
+            ctx = UIContext.activeContext()
+            if ctx:
+                vf = ctx.getCurrentViewFrame()
+                if vf:
+                    return vf.getCurrentBinaryView()
+        except ImportError:
+            pass  # UI not available (headless mode)
+        return self.bv  # fallback to stored bv
+
+    def exposed_list_open(self):
+        global g_loaded_bvs
+        result = []
+        # ui context
+        try:
+            from binaryninjaui import UIContext
+            seen = set()
+            for ctx in UIContext.allContexts():
+                vf = ctx.getCurrentViewFrame()
+                if vf:
+                    bv = vf.getCurrentBinaryView()
+                    if bv and bv.file.filename not in seen:
+                        seen.add(bv.file.filename)
+                        result.append((len(result), bv.file.filename))
+        except (ImportError, AttributeError):
+            pass
+        # loaded bins
+        for bv in g_loaded_bvs:
+            try:
+                fn = bv.file.filename
+                if fn and fn not in [r[1] for r in result]:
+                    result.append((len(result), fn))
+            except:
+                pass
+        # stored bv, no bins loaded =(
+        if not result and self.bv:
+            try:
+                result.append((0, self.bv.file.filename))
+            except:
+                pass
+        return result
+
+    def exposed_get_open(self, index: int):
+        global g_loaded_bvs
+        all_bvs = []
+        # get ui
+        try:
+            from binaryninjaui import UIContext
+            seen = set()
+            for ctx in UIContext.allContexts():
+                vf = ctx.getCurrentViewFrame()
+                if vf:
+                    bv = vf.getCurrentBinaryView()
+                    if bv and id(bv) not in seen:
+                        seen.add(id(bv))
+                        all_bvs.append(bv)
+        except (ImportError, AttributeError):
+            pass
+        # loaded bins
+        for bv in g_loaded_bvs:
+            if id(bv) not in {id(b) for b in all_bvs}:
+                all_bvs.append(bv)
+        # fallback
+        if not all_bvs and self.bv:
+            all_bvs.append(self.bv)
+        if 0 <= index < len(all_bvs):
+            return all_bvs[index]
+        return None
 
     def exposed_eval(self, cmd):
-        return eval(cmd)
-    
+        global g_exec_ns
+        g_exec_ns['binaryninja'] = binaryninja
+        g_exec_ns['bv'] = self.exposed_bv()
+        return eval(cmd, g_exec_ns)
+
+    def exposed_exec(self, code: str, return_var: str = None):
+        """
+
+        server side exec for big stuff
+
+        Example:
+            c.root.exec('''
+bv = binaryninja.load("/path/to/binary")
+bv.update_analysis_and_wait()
+result = [f.name for f in bv.functions]
+            ''', 'result')
+        """
+        global g_exec_ns
+        # active bv
+        current_bv = self.exposed_bv()
+        g_exec_ns['binaryninja'] = binaryninja
+        g_exec_ns['bv'] = current_bv
+        exec(code, g_exec_ns)
+        if return_var:
+            return g_exec_ns.get(return_var)
+        return None
+
+    def exposed_reset_ns(self):
+        global g_exec_ns
+        g_exec_ns = {}
+
     def exposed_import_module(self, mod):
         return importlib.import_module(mod)
 
     def exposed_reload_module(self, mod):
         return importlib.reload(mod)
+
+    def exposed_load(self, path: str, update_analysis: bool = True):
+        """Load a binary and optionally wait for analysis - returns BinaryView."""
+        global g_loaded_bvs
+        bv = binaryninja.load(path)
+        if bv:
+            if update_analysis:
+                bv.update_analysis_and_wait()
+            g_loaded_bvs.append(bv)
+        return bv
 
 
 def is_service_started():
@@ -88,7 +197,6 @@ def is_service_started():
 
 
 def start_service(host: str, port: int, bv: binaryninja.binaryview.BinaryView) -> None:
-    """Starting the RPyC server"""
     global g_Server, __bv
     g_Server = None
     __bv = bv
@@ -108,6 +216,8 @@ def start_service(host: str, port: int, bv: binaryninja.binaryview.BinaryView) -
                     "allow_getattr": True,
                     "allow_setattr": True,
                     "allow_delattr": True,
+                    "allow_pickle": True,
+                    "sync_request_timeout": None,
                 },
             )
             break
